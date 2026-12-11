@@ -14,6 +14,39 @@ struct Source { mirror: String, channel: String, meta: Meta }
 #[derive(Serialize, Deserialize)]
 struct Installed { version: String, channel: String, files: Vec<String> }
 type Db = BTreeMap<String, Installed>;
+/// An unfinished install. One tab separated line in broken.txt: name, version, channel, source, files...
+struct Broken { version: String, channel: String, source: String, files: Vec<String> }
+type BrokenDb = BTreeMap<String, Broken>;
+const BROKEN: &str = "etc/bin/broken.txt";
+
+fn load_broken() -> Res<BrokenDb> {
+    let s = match fs::read_to_string(path(BROKEN)) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut out = BrokenDb::new();
+    for line in s.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 4 { return Err(format!("bad line in {BROKEN}: {line}").into()); }
+        out.insert(f[0].into(), Broken { version: f[1].into(), channel: f[2].into(), source: f[3].into(),
+            files: f[4..].iter().map(|x| x.to_string()).collect() });
+    }
+    Ok(out)
+}
+fn save_broken(b: &BrokenDb) -> Res<()> {
+    let mut s = String::new();
+    for (n, i) in b {
+        let mut f = vec![n.as_str(), &i.version, &i.channel, &i.source];
+        f.extend(i.files.iter().map(String::as_str));
+        s += &f.join("\t");
+        s.push('\n');
+    }
+    let tmp = path(&format!("{BROKEN}.tmp"));
+    fs::write(&tmp, s)?;
+    fs::rename(tmp, path(BROKEN))?;
+    Ok(())
+}
 
 fn path(p: &str) -> PathBuf { Path::new(ROOT).join(p) }
 
@@ -77,58 +110,139 @@ fn safe(p: &Path) -> bool {
         && !p.starts_with("etc/bin") && p != Path::new("bin/bin")
 }
 
-fn delete(files: &[String]) {
-    for f in files { let _ = fs::remove_file(path(f)); }
+/// True if any parent folder of p is a symlink on disk.
+fn through_link(p: &Path) -> bool {
+    p.ancestors().skip(1).filter(|a| !a.as_os_str().is_empty())
+        .any(|a| fs::symlink_metadata(Path::new(ROOT).join(a)).map_or(false, |m| m.file_type().is_symlink()))
 }
 
-fn extract(name: &str, data: &[u8], db: &Db) -> Res<Vec<String>> {
-    // pass 1 validates everything, pass 2 writes
+fn delete(files: &[String]) {
+    for f in files {
+        let p = Path::new(f);
+        if safe(p) && !through_link(p) { let _ = fs::remove_file(path(f)); }
+    }
+}
+
+/// Deletes the files that no other installed package owns.
+fn delete_unowned(name: &str, files: &[String], db: &Db) {
+    let mine: Vec<String> = files.iter()
+        .filter(|f| !db.iter().any(|(o, i)| o != name && i.files.contains(f))).cloned().collect();
+    delete(&mine);
+}
+
+fn entry_path<R: Read>(e: &tar::Entry<R>) -> Res<PathBuf> {
+    Ok(e.path()?.components().filter(|c| *c != Component::CurDir).collect())
+}
+
+/// Checks the whole archive without writing anything, returns its file list.
+fn check(name: &str, data: &[u8], db: &Db) -> Res<Vec<String>> {
     let mut files = Vec::new();
-    for write in [false, true] {
-        let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(data));
-        for entry in ar.entries()? {
-            let mut e = entry?;
-            let p: PathBuf = e.path()?.components().filter(|c| *c != Component::CurDir).collect();
-            let kind = e.header().entry_type();
-            if kind.is_dir() { continue; }
-            if !safe(&p) { return Err(format!("unsafe path in package: {}", p.display()).into()); }
-            if kind.is_symlink() {
-                let t = e.link_name()?.ok_or("bad symlink")?;
-                if !t.components().all(|c| matches!(c, Component::Normal(_))) {
-                    return Err("symlink must point inside its own folder".into());
-                }
-            } else if !kind.is_file() {
-                return Err("unsupported entry type in package".into());
+    let mut links = Vec::new();
+    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(data));
+    for entry in ar.entries()? {
+        let e = entry?;
+        let p = entry_path(&e)?;
+        let kind = e.header().entry_type();
+        if kind.is_dir() { continue; }
+        if !safe(&p) { return Err(format!("unsafe path in package: {}", p.display()).into()); }
+        if kind.is_symlink() {
+            let t = e.link_name()?.ok_or("bad symlink")?;
+            if !t.components().all(|c| matches!(c, Component::Normal(_))) {
+                return Err("symlink must point inside its own folder".into());
             }
-            let rel = p.to_str().ok_or("non UTF-8 path")?.to_string();
-            if write {
-                let dest = path(&rel);
-                fs::create_dir_all(dest.parent().ok_or("bad path")?)?;
-                let _ = fs::remove_file(&dest);
-                e.unpack(&dest)?;
-            } else {
-                if let Some((o, _)) = db.iter().find(|(o, i)| *o != name && i.files.contains(&rel)) {
-                    return Err(format!("{rel} already belongs to {o}").into());
-                }
-                files.push(rel);
-            }
+            links.push(p.clone());
+        } else if !kind.is_file() {
+            return Err("unsupported entry type in package".into());
+        }
+        let rel = p.to_str().ok_or("non UTF-8 path")?.to_string();
+        if rel.chars().any(char::is_control) { return Err("control character in path".into()); }
+        if let Some((o, _)) = db.iter().find(|(o, i)| *o != name && i.files.contains(&rel)) {
+            return Err(format!("{rel} already belongs to {o}").into());
+        }
+        files.push(rel);
+    }
+    // nothing may go through a symlink, whether it's on disk or in this archive
+    for f in &files {
+        let p = Path::new(f);
+        if through_link(p) || links.iter().any(|l| p != l && p.starts_with(l)) {
+            return Err(format!("{f} goes through a symlink").into());
         }
     }
     Ok(files)
 }
 
-fn install(name: &str, data: &[u8], version: &str, channel: &str) -> Res<()> {
-    if !valid_name(name) { return Err("invalid package name".into()); }
-    let mut db: Db = load("etc/bin/installed.json")?;
-    let files = extract(name, data, &db)?;
-    if let Some(old) = db.get(name) {
-        let stale: Vec<String> = old.files.iter().filter(|f| !files.contains(f)).cloned().collect();
-        delete(&stale);
+fn unpack(data: &[u8]) -> Res<()> {
+    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(data));
+    for entry in ar.entries()? {
+        let mut e = entry?;
+        if e.header().entry_type().is_dir() { continue; }
+        let p = entry_path(&e)?;
+        if through_link(&p) { return Err(format!("{} goes through a symlink", p.display()).into()); }
+        let dest = Path::new(ROOT).join(&p);
+        fs::create_dir_all(dest.parent().ok_or("bad path")?)?;
+        let _ = fs::remove_file(&dest);
+        e.unpack(&dest)?;
     }
+    Ok(())
+}
+
+fn install(name: &str, data: &[u8], version: &str, channel: &str, source: &str) -> Res<()> {
+    if !valid_name(name) { return Err("invalid package name".into()); }
+    if source.chars().any(char::is_control) { return Err("control character in file path".into()); }
+    let mut db: Db = load("etc/bin/installed.json")?;
+    let files = check(name, data, &db)?;
+
+    // record it as broken first, so a failure or a killed process leaves a trace
+    let mut broken = load_broken()?;
+    let mut tracked = files.clone();
+    if let Some(prev) = broken.get(name) {
+        tracked.extend(prev.files.iter().filter(|f| !files.contains(f)).cloned());
+    }
+    broken.insert(name.into(), Broken { version: version.into(), channel: channel.into(),
+        source: source.into(), files: tracked.clone() });
+    save_broken(&broken)?;
+
+    unpack(data).map_err(|e| format!("{e}\n{name} is half installed, run bin --fix-broken or bin --remove-broken"))?;
+
+    if let Some(old) = db.get(name) { tracked.extend(old.files.iter().cloned()); }
+    let stale: Vec<String> = tracked.into_iter().filter(|f| !files.contains(f)).collect();
+    delete_unowned(name, &stale, &db);
     db.insert(name.into(), Installed { version: version.into(), channel: channel.into(), files });
     save("etc/bin/installed.json", &db)?;
+    broken.remove(name);
+    save_broken(&broken)?;
     println!("installed {name} {version}");
     Ok(())
+}
+
+fn fix_broken() -> Res<i32> {
+    let broken = load_broken()?;
+    if broken.is_empty() { println!("nothing broken"); }
+    let mut failed = 0;
+    for (n, b) in &broken {
+        let result = if b.channel == "local" {
+            fs::read(&b.source).map_err(Into::into).and_then(|d| install(n, &d, &b.version, &b.channel, &b.source))
+        } else {
+            add_remote(n, &b.channel)
+        };
+        if let Err(e) = result { eprintln!("{n}: {e}"); failed = 1; }
+    }
+    Ok(failed)
+}
+
+/// Removes every half installed package, including an older version a failed upgrade left behind.
+fn remove_broken() -> Res<()> {
+    let mut broken = load_broken()?;
+    if broken.is_empty() { println!("nothing broken"); return Ok(()); }
+    let mut db: Db = load("etc/bin/installed.json")?;
+    for (n, b) in std::mem::take(&mut broken) {
+        let mut files = b.files;
+        if let Some(old) = db.remove(&n) { files.extend(old.files); }
+        delete_unowned(&n, &files, &db);
+        println!("removed {n}");
+    }
+    save("etc/bin/installed.json", &db)?;
+    save_broken(&broken)
 }
 
 fn add_remote(name: &str, channel: &str) -> Res<()> {
@@ -142,7 +256,7 @@ fn add_remote(name: &str, channel: &str) -> Res<()> {
         let data = get(&format!("{m}/{channel}/{}", pkg.file))?;
         let hash: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
         if !hash.eq_ignore_ascii_case(&pkg.sha256) { return Err("sha256 mismatch".into()); }
-        return install(name, &data, &pkg.version, channel);
+        return install(name, &data, &pkg.version, channel, "");
     }
     Err(format!("{name} not found on any mirror ({channel})").into())
 }
@@ -159,7 +273,8 @@ fn run() -> Res<i32> {
             let name = if local {
                 let n = Path::new(target).file_name().and_then(|n| n.to_str()).ok_or("bad file")?;
                 let n = n.strip_suffix(".tar.gz").ok_or("local package must be .tar.gz")?;
-                install(n, &fs::read(target)?, "local", "local")?;
+                let source = fs::canonicalize(target)?;
+                install(n, &fs::read(&source)?, "local", "local", source.to_str().ok_or("non UTF-8 path")?)?;
                 n
             } else {
                 add_remote(target, if debug { "debug" } else { "release" })?;
@@ -172,8 +287,14 @@ fn run() -> Res<i32> {
         }
         ["remove", name] => {
             let mut db: Db = load("etc/bin/installed.json")?;
-            delete(&db.remove(*name).ok_or("not installed")?.files);
+            let mut broken = load_broken()?;
+            let (old, half) = (db.remove(*name), broken.remove(*name));
+            if old.is_none() && half.is_none() { return Err("not installed".into()); }
+            let mut files = old.map(|i| i.files).unwrap_or_default();
+            files.extend(half.map(|b| b.files).unwrap_or_default());
+            delete_unowned(name, &files, &db);
             save("etc/bin/installed.json", &db)?;
+            save_broken(&broken)?;
             println!("removed {name}");
         }
         ["list"] => {
@@ -200,6 +321,8 @@ fn run() -> Res<i32> {
             if !found { return Err("nothing found (try bin update)".into()); }
         }
         ["update"] => update()?,
+        ["--fix-broken"] => return fix_broken(),
+        ["--remove-broken"] => remove_broken()?,
         ["upgrade", target] => {
             update()?;
             let cache: Vec<Source> = load("etc/bin/cache.json")?;
@@ -218,7 +341,7 @@ fn run() -> Res<i32> {
             return Ok(failed);
         }
         _ => {
-            eprintln!("usage: bin add [-d] [-l] [-r] <pkg|file> | remove <pkg> | show <pkg> | search <text> | list | update | upgrade <pkg|all>");
+            eprintln!("usage: bin add [-d] [-l] [-r] <pkg|file> | remove <pkg> | show <pkg> | search <text> | list | update | upgrade <pkg|all> | --fix-broken | --remove-broken");
             return Ok(2);
         }
     }
