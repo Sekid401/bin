@@ -10,18 +10,23 @@ what I use (Termux)
 
 bashrc:
 
+```bash
 rish() {
-if [ $# -eq 0 ]; then
-~/rish -c 'ENV=/data/user_de/0/com.android.shell/.mkshrc exec sh -i'
-else
-~/rish -c ". /data/user_de/0/com.android.shell/.mkshrc; $*"
-fi
+  if [ $# -eq 0 ]; then
+    ~/rish -c 'ENV=/data/user_de/0/com.android.shell/.mkshrc exec sh -i'
+  else
+    ~/rish -c ". /data/user_de/0/com.android.shell/.mkshrc; $*"
+  fi
 }
+```
 
 mkshrc in /data/user_de/0/com.android.shell/:
 
+
+```sh
 . /system/etc/mkshrc
 export ADBHOME=/data/user_de/0/com.android.shell
 export PATH=$ADBHOME/files/bin:$PATH
+```
 
 Note: you can copy both if you wanna, they're not required, the only important one is the PATH one, you have to add the function that gives adb and then create a .mkshrc anywhere you want & tell adb to source it, the .mkshrc itself needs the PATH in it
